@@ -4,8 +4,26 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, mock_open, patch
 
-from aind_data_migration_utils.migrate import Migrator
+from aind_data_migration_utils.migrate import Migrator, _upgrades_cleanly
 import requests
+
+
+class TestUpgradesCleanly(unittest.TestCase):
+    """Tests for _upgrades_cleanly"""
+
+    @patch("aind_metadata_upgrader.upgrade.Upgrade")
+    def test_true_when_upgrade_succeeds(self, mock_upgrade):
+        """The record upgrades, and the upgrader receives a copy rather than the record."""
+        record = {"name": "rec"}
+        self.assertTrue(_upgrades_cleanly(record))
+        passed = mock_upgrade.call_args.args[0]
+        self.assertEqual(passed, record)
+        self.assertIsNot(passed, record)
+
+    @patch("aind_metadata_upgrader.upgrade.Upgrade", side_effect=ValueError("bad funder"))
+    def test_false_when_upgrade_raises(self, mock_upgrade):
+        """Any upgrader exception means the record does not upgrade."""
+        self.assertFalse(_upgrades_cleanly({"name": "rec"}))
 
 
 class TestMigrator(unittest.TestCase):
@@ -185,6 +203,71 @@ class TestMigrator(unittest.TestCase):
         migrator._migrate()
 
         self.assertEqual(migrator.results, [{"name": "old_name", "status": "failed", "notes": "Migration error"}])
+
+    @patch("aind_data_migration_utils.migrate._upgrades_cleanly")
+    @patch("aind_data_migration_utils.migrate.setup_logger")
+    @patch("aind_data_migration_utils.migrate.MetadataDbClient")
+    def test_migrate_blocks_upgrade_regression(self, MockMetadataDbClient, mock_setup_logger, mock_upgrades):
+        """A record the migration turns from upgradable into broken must not be written."""
+        # first call checks the migrated record (broken), second checks the original (fine)
+        mock_upgrades.side_effect = [False, True]
+        migration_callback = MagicMock(return_value={"name": "rec"})
+        migrator = Migrator({"field": "value"}, migration_callback, prod=True, path="test_path")
+        migrator.original_records = [{"name": "rec"}]
+
+        migrator._migrate()
+
+        self.assertEqual(migrator.migrated_records, [])
+        self.assertEqual(migrator.results[0]["status"], "failed")
+        self.assertIn("upgrade", migrator.results[0]["notes"])
+
+    @patch("aind_data_migration_utils.migrate._upgrades_cleanly")
+    @patch("aind_data_migration_utils.migrate.setup_logger")
+    @patch("aind_data_migration_utils.migrate.MetadataDbClient")
+    def test_migrate_allows_already_broken_record(self, MockMetadataDbClient, mock_setup_logger, mock_upgrades):
+        """A record that could not upgrade before the migration is not blocked by this check."""
+        mock_upgrades.side_effect = [False, False]
+        migration_callback = MagicMock(return_value={"name": "rec"})
+        migrator = Migrator({"field": "value"}, migration_callback, prod=True, path="test_path")
+        migrator.original_records = [{"name": "rec"}]
+
+        migrator._migrate()
+
+        self.assertEqual(migrator.migrated_records, [{"name": "rec"}])
+        self.assertEqual(migrator.results, [])
+
+    @patch("aind_data_migration_utils.migrate._upgrades_cleanly")
+    @patch("aind_data_migration_utils.migrate.setup_logger")
+    @patch("aind_data_migration_utils.migrate.MetadataDbClient")
+    def test_migrate_skips_before_check_when_result_is_clean(
+        self, MockMetadataDbClient, mock_setup_logger, mock_upgrades
+    ):
+        """When the migrated record upgrades cleanly the original is never re-checked."""
+        mock_upgrades.return_value = True
+        migration_callback = MagicMock(return_value={"name": "rec"})
+        migrator = Migrator({"field": "value"}, migration_callback, prod=True, path="test_path")
+        migrator.original_records = [{"name": "rec"}]
+
+        migrator._migrate()
+
+        self.assertEqual(migrator.migrated_records, [{"name": "rec"}])
+        self.assertEqual(mock_upgrades.call_count, 1)
+
+    @patch("aind_data_migration_utils.migrate.setup_logger")
+    @patch("aind_data_migration_utils.migrate.MetadataDbClient")
+    def test_downstream_check_disabled_for_v2(self, MockMetadataDbClient, mock_setup_logger):
+        """v2 records are not produced by the upgrader, so the check does not apply."""
+        migrator = Migrator({"field": "value"}, MagicMock(), prod=True, path="test_path", version="v2")
+        self.assertFalse(migrator.check_downstream_upgrade)
+
+    @patch("aind_data_migration_utils.migrate.setup_logger")
+    @patch("aind_data_migration_utils.migrate.MetadataDbClient")
+    def test_downstream_check_can_be_opted_out(self, MockMetadataDbClient, mock_setup_logger):
+        """The check can be turned off explicitly for a migration that needs to bypass it."""
+        migrator = Migrator(
+            {"field": "value"}, MagicMock(), prod=True, path="test_path", check_downstream_upgrade=False
+        )
+        self.assertFalse(migrator.check_downstream_upgrade)
 
     @patch("aind_data_migration_utils.migrate.setup_logger")
     @patch("aind_data_migration_utils.migrate.MetadataDbClient")

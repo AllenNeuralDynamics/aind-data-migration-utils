@@ -1,6 +1,7 @@
 """Migration script wrapper"""
 
 import logging
+from copy import deepcopy
 from pathlib import Path
 from typing import Callable, List
 
@@ -11,6 +12,30 @@ from aind_data_access_api.document_db import MetadataDbClient
 from aind_data_migration_utils.utils import hash_records, setup_logger
 
 ALWAYS_KEEP_FIELDS = ["name", "location"]
+
+
+def _upgrades_cleanly(record: dict) -> bool:
+    """Whether aind-metadata-upgrader can turn this v1 record into a valid v2 record.
+
+    The record is copied first because the upgrader mutates what it is given.
+
+    Parameters
+    ----------
+    record : dict
+        A v1 metadata record.
+
+    Returns
+    -------
+    bool
+        True if the upgrade succeeds.
+    """
+    from aind_metadata_upgrader.upgrade import Upgrade
+
+    try:
+        Upgrade(deepcopy(record))
+        return True
+    except Exception:
+        return False
 
 
 class Migrator:
@@ -27,6 +52,7 @@ class Migrator:
         id_list: List[str] = None,
         id_batch_size: int = 100,
         version: str = "v1",
+        check_downstream_upgrade: bool = True,
     ):
         """Set up a migration script
 
@@ -56,6 +82,13 @@ class Migrator:
             legacy (aind-data-schema <2.0) records, which are synced into v2 by
             aind-metadata-upgrader, while records created after the v2 transition exist only
             in v2. See the README for guidance on choosing.
+        check_downstream_upgrade : bool, optional
+            For v1 migrations, refuse to write any record that this migration turns from
+            upgradable into non-upgradable. Default True. A v1 record that cannot be
+            upgraded has no v2 counterpart, so it disappears from everything that reads v2.
+            Records that already failed to upgrade before the migration are untouched by
+            this check, so a partial projection or pre-existing breakage will not block a
+            migration. Ignored when version is "v2".
         """
 
         # Validate that query and id_list are not both provided
@@ -88,6 +121,18 @@ class Migrator:
 
         self.original_records = []
         self.results = []
+
+        # Only v1 records are upgraded into v2, so the check is meaningless for v2
+        self.check_downstream_upgrade = check_downstream_upgrade and version == "v1"
+        if self.check_downstream_upgrade:
+            try:
+                import aind_metadata_upgrader  # noqa: F401
+            except ImportError as e:  # pragma: no cover
+                raise ImportError(
+                    "check_downstream_upgrade requires aind-metadata-upgrader. Install it, "
+                    "or pass check_downstream_upgrade=False to write records without "
+                    "verifying that they still upgrade into v2."
+                ) from e
 
         # Initialize the client
         self.version = version
@@ -197,8 +242,12 @@ class Migrator:
         self.migrated_records = []
 
         for record in self.original_records:
+            # Snapshot before the callback runs: callbacks routinely mutate the record
+            # in place and return it, so afterwards there is no "before" left to compare.
+            before = deepcopy(record) if self.check_downstream_upgrade else None
+
             try:
-                self.migrated_records.append(self.migration_callback(record))
+                migrated = self.migration_callback(record)
             except Exception as e:
                 logging.error(f"Error migrating record {record['name']}: {e}")
                 self.results.append(
@@ -208,6 +257,49 @@ class Migrator:
                         "notes": str(e),
                     }
                 )
+                continue
+
+            if self.check_downstream_upgrade and not self._downstream_upgrade_ok(before, migrated):
+                continue
+
+            self.migrated_records.append(migrated)
+
+    def _downstream_upgrade_ok(self, before: dict, after: dict) -> bool:
+        """Whether this migration left the record able to upgrade into v2.
+
+        Only a before/after regression is reported. A record that already failed to
+        upgrade is passed through untouched, because that failure predates this
+        migration and because records fetched with a partial projection often cannot
+        upgrade in isolation.
+
+        Parameters
+        ----------
+        before : dict
+            The record as retrieved, before the migration callback ran.
+        after : dict
+            The record the migration callback returned.
+
+        Returns
+        -------
+        bool
+            True if the record may be written.
+        """
+        if _upgrades_cleanly(after):
+            return True
+        if not _upgrades_cleanly(before):
+            return True
+
+        name = after.get("name", after.get("_id"))
+        note = "Migration would break the v1 to v2 upgrade for this record; not written."
+        logging.error(f"{name}: {note}")
+        self.results.append(
+            {
+                "name": name,
+                "status": "failed",
+                "notes": note,
+            }
+        )
+        return False
 
     def _upsert(self):
         """Upsert the data"""
