@@ -4,8 +4,26 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, mock_open, patch
 
-from aind_data_migration_utils.migrate import Migrator
+from aind_data_migration_utils.migrate import Migrator, _upgrades_cleanly
 import requests
+
+
+class TestUpgradesCleanly(unittest.TestCase):
+    """Tests for _upgrades_cleanly"""
+
+    @patch("aind_metadata_upgrader.upgrade.Upgrade")
+    def test_true_when_upgrade_succeeds(self, mock_upgrade):
+        """The record upgrades, and the upgrader receives a copy rather than the record."""
+        record = {"name": "rec"}
+        self.assertTrue(_upgrades_cleanly(record))
+        passed = mock_upgrade.call_args.args[0]
+        self.assertEqual(passed, record)
+        self.assertIsNot(passed, record)
+
+    @patch("aind_metadata_upgrader.upgrade.Upgrade", side_effect=ValueError("bad funder"))
+    def test_false_when_upgrade_raises(self, mock_upgrade):
+        """Any upgrader exception means the record does not upgrade."""
+        self.assertFalse(_upgrades_cleanly({"name": "rec"}))
 
 
 class TestMigrator(unittest.TestCase):
